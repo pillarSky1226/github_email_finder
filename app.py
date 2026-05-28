@@ -1,6 +1,9 @@
 import streamlit as st
 import requests
-import time
+import sqlite3
+import csv
+import io
+import os
 from collections import defaultdict, namedtuple
 
 # Constants
@@ -8,135 +11,210 @@ API_URL = 'https://api.github.com'
 HEADER = {'Accept': 'application/vnd.github.v3+json'}
 Repository = namedtuple('Repository', ['name', 'is_fork'])
 
+# Separate Archive Files
+DB_SCANNED = 'scanned_users.db'
+DB_DETECTED = 'detected_emails.db'
+
+def init_db():
+    """Initialize separate database files for usernames and detected details."""
+    # 1. Scanned Usernames Archive (All searches)
+    conn1 = sqlite3.connect(DB_SCANNED)
+    conn1.execute("CREATE TABLE IF NOT EXISTS scanned (username TEXT UNIQUE)")
+    conn1.close()
+
+    # 2. Detected Emails Archive (Only findings)
+    conn2 = sqlite3.connect(DB_DETECTED)
+    cursor2 = conn2.cursor()
+    cursor2.execute("""
+        CREATE TABLE IF NOT EXISTS detected_emails (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            personal_email TEXT UNIQUE,
+            github_name TEXT,
+            github_profile_url TEXT
+        )
+    """)
+    conn2.commit()
+    conn2.close()
+
+def save_username_to_archive(username):
+    """Save every scanned username to the archive file."""
+    conn = sqlite3.connect(DB_SCANNED)
+    try:
+        conn.execute("INSERT OR IGNORE INTO scanned (username) VALUES (?)", (username.strip().lower(),))
+        conn.commit()
+    finally:
+        conn.close()
+
+def save_detected_to_archive(email, username, name):
+    """Save detailed findings (excluding username) to the detected emails file."""
+    profile_url = f"https://github.com/{username}"
+    conn = sqlite3.connect(DB_DETECTED)
+    try:
+        conn.execute("""
+            INSERT OR IGNORE INTO detected_emails (
+                personal_email, github_name, github_profile_url
+            ) VALUES (?, ?, ?)
+        """, (email, name, profile_url))
+        conn.commit()
+    finally:
+        conn.close()
+
+def is_username_scanned(username):
+    """Check if the username has ever been scanned."""
+    conn = sqlite3.connect(DB_SCANNED)
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM scanned WHERE username = ?", (username.strip().lower(),))
+    res = cursor.fetchone()
+    conn.close()
+    return res is not None
+
+def fetch_scanned_users():
+    """Retrieve all usernames from the archive file."""
+    conn = sqlite3.connect(DB_SCANNED)
+    rows = conn.execute("SELECT username FROM scanned ORDER BY username ASC").fetchall()
+    conn.close()
+    return [r[0] for r in rows]
+
+def fetch_detected_users():
+    """Retrieve found user details (Email, Name, Profile URL)."""
+    conn = sqlite3.connect(DB_DETECTED)
+    rows = conn.execute("SELECT personal_email, github_name, github_profile_url FROM detected_emails ORDER BY id DESC").fetchall()
+    conn.close()
+    return rows
+
+def generate_detected_csv():
+    """Convert found user details to CSV format."""
+    rows = fetch_detected_users()
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Email", "Name", "Profile URL"])
+    for r in rows:
+        writer.writerow([r[0], r[1], r[2]])
+    return output.getvalue()
+
+def reset_detected_db():
+    """Clear all records from the detected emails archive."""
+    conn = sqlite3.connect(DB_DETECTED)
+    try:
+        conn.execute("DELETE FROM detected_emails")
+        conn.execute("DELETE FROM sqlite_sequence WHERE name='detected_emails'")
+        conn.commit()
+    finally:
+        conn.close()
+
 def is_public_email(email):
-    """
-    Returns True only if the email is a real personal/external email.
-    Explicitly excludes all GitHub system and noreply addresses.
-    """
-    if not email:
-        return False
+    if not email: return False
     email = email.lower()
-    # Exclude addresses containing 'noreply' or ending with '@github.com'
-    if 'noreply' in email or email.endswith('@github.com'):
-        return False
-    return True
+    return not ('noreply' in email or email.endswith('@github.com'))
 
 def get_repos(username, token=None):
     headers = HEADER.copy()
-    if token:
-        headers['Authorization'] = f'token {token}'
-    
+    if token: headers['Authorization'] = f'token {token}'
     repos = []
     page = 1
     while True:
         url = f"{API_URL}/users/{username}/repos?per_page=100&page={page}"
         response = requests.get(url, headers=headers)
-        if response.status_code != 200:
-            return repos, response.json().get('message', 'Error')
-        
+        if response.status_code != 200: return repos, response.json().get('message', 'Error')
         data = response.json()
         if not data: break
-        
         for repo in data:
             repos.append(Repository(name=repo['name'], is_fork=repo['fork']))
-        
         if len(data) < 100: break
         page += 1
     return repos, None
- 
+
 def scan_repository(username, repo_name, token=None):
     headers = HEADER.copy()
-    if token: 
-        headers['Authorization'] = f'token {token}'
-    
-    emails_found = defaultdict(set)
-    page = 1
-    while True:
-        url = f"{API_URL}/repos/{username}/{repo_name}/commits?per_page=100&page={page}"
-        response = requests.get(url, headers=headers)
-        
-        # Handle Rate Limiting gracefully
-        if response.status_code == 403:
-            st.warning("Rate limit reached. Please provide a token or wait 60 minutes.")
-            break
-        if response.status_code != 200:
-            break
-            
-        commits = response.json()
-        if not commits or not isinstance(commits, list): break
-        
-        for c_wrapper in commits:
-            author_data = c_wrapper.get('author')
-            if author_data and author_data.get('login', '').lower() == username.lower():
-                commit = c_wrapper.get('commit', {})
-                
-                for role in ['author', 'committer']:
-                    user_info = commit.get(role, {})
-                    email = user_info.get('email')
-                    if email:
-                        emails_found[email].add(user_info.get('name', ''))
-                        # STOP SEARCH ONLY IF: It's a real personal email (not GitHub)
-                        if is_public_email(email):
-                            return emails_found, True
-        
-        if len(commits) < 100: break
-        page += 1
-    return emails_found, False
+    if token: headers['Authorization'] = f'token {token}'
+    url = f"{API_URL}/repos/{username}/{repo_name}/commits?per_page=100"
+    response = requests.get(url, headers=headers)
+    if response.status_code != 200: return None, None, False
+    commits = response.json()
+    if not commits or not isinstance(commits, list): return None, None, False
+    for c_wrapper in commits:
+        author_data = c_wrapper.get('author')
+        if author_data and author_data.get('login', '').lower() == username.lower():
+            commit = c_wrapper.get('commit', {})
+            user_info = commit.get('author', {})
+            email, name = user_info.get('email'), user_info.get('name', username)
+            if email and is_public_email(email): return email, name, True
+    return None, None, False
 
-# --- Streamlit UI ---
-st.set_page_config(page_title="GitHub Email Finder", page_icon="🔍")
-st.title("🔍 GitHub Exposed Email Finder")
-st.markdown("Scanning for **true personal emails**. GitHub system/noreply addresses will be ignored.")
+# --- UI ---
+st.set_page_config(page_title="GitHub Archive Manager", layout="wide")
+init_db()
 
-col1, col2 = st.columns([3, 2])
-with col1:
-    username = st.text_input("GitHub Username", placeholder="e.g. octocat")
-with col2:
-    token = st.text_input("Personal Access Token (Optional)", type="password", help="Significantly increases search limits.")
+st.title("📂 GitHub Archive Management")
 
-if st.button("Start Search", type="primary"):
-    if not username:
-        st.error("Please enter a username.")
+# --- Stats Section ---
+found_data = fetch_detected_users()
+archived_usernames = fetch_scanned_users()
+
+c1, c2 = st.columns(2)
+c1.metric("Users with Found Emails", len(found_data))
+c2.metric("Total Archived Usernames", len(archived_usernames))
+
+# --- Preview Section ---
+tab1, tab2 = st.tabs(["✨ Found Users (Emails)", "🗄️ Archived Usernames"])
+
+with tab1:
+    if found_data:
+        col_dl, col_rs = st.columns([1, 4])
+        with col_dl:
+            st.download_button(
+                label="📥 Download",
+                data=generate_detected_csv(),
+                file_name="found_github_emails.csv",
+                mime="text/csv"
+            )
+        with col_rs:
+            if st.button("🗑️ Clear Archive", type="secondary"):
+                reset_detected_db()
+                st.success("Archive cleared successfully!")
+                st.rerun()
+        table_found = [{"#": i, "Email": r[0], "Name": r[1], "Profile URL": r[2]} for i, r in enumerate(found_data, 1)]
+        st.table(table_found)
     else:
-        with st.status(f"Searching for real email for {username}...", expanded=True) as status:
-            status.write("Checking repositories...")
-            repos, err = get_repos(username, token)
-            
+        st.info("No emails found yet.")
+
+with tab2:
+    if archived_usernames:
+        table_archived = [{"#": i, "Username": name} for i, name in enumerate(archived_usernames, 1)]
+        st.table(table_archived)
+    else:
+        st.info("Archive is empty.")
+
+st.divider()
+
+# --- Search Section ---
+col_u, col_t = st.columns([3, 2])
+username_input = col_u.text_input("Enter GitHub Username")
+token = col_t.text_input("Token (Optional)", type="password")
+
+if st.button("Scan & Archive", type="primary"):
+    if not username_input:
+        st.error("Please enter a username.")
+    elif is_username_scanned(username_input):
+        st.warning(f"User `{username_input}` has already been scanned.")
+    else:
+        with st.status(f"Processing `{username_input}`...") as status:
+            save_username_to_archive(username_input)
+            repos, err = get_repos(username_input, token)
             if err:
-                st.error(f"GitHub API Error: {err}")
-                status.update(label="Search Failed", state="error")
-            elif not repos:
-                st.warning("No public repositories found.")
-                status.update(label="Scan Complete", state="complete")
+                st.error(err)
             else:
-                final_emails = defaultdict(set)
-                found_true_personal = False
-                
-                # Sort repos so newest/original repos are checked first
+                found_email, found_name = None, None
                 for repo in repos:
-                    status.write(f"Scanning `{repo.name}`...")
-                    repo_emails, is_personal = scan_repository(username, repo.name, token)
-                    
-                    for email, names in repo_emails.items():
-                        final_emails[email].update(names)
-                    
-                    if is_personal:
-                        found_true_personal = True
-                        status.write("✅ **Real personal email identified! Stopping.**")
+                    status.write(f"Checking `{repo.name}`...")
+                    email, name, success = scan_repository(username_input, repo.name, token)
+                    if success:
+                        found_email, found_name = email, name
+                        save_detected_to_archive(email, username_input, name)
                         break
                 
-                status.update(label="Scan Finished" if found_true_personal else "Scan Complete (No personal email found)", 
-                             state="complete")
-
-                st.divider()
-                if final_emails:
-                    st.subheader("Results")
-                    for email, names in final_emails.items():
-                        name_list = "; ".join(filter(None, names))
-                        if is_public_email(email):
-                            st.success(f"**{email}** (Personal Email) — {name_list}")
-                        else:
-                            # Still show them, but label as system emails
-                            st.info(f"{email} (GitHub System/No-Reply) — {name_list}")
+                if found_email:
+                    st.success(f"✅ Found: {found_name}")
+                    st.info(f"Email: {found_email}")
                 else:
-                    st.info("No emails found.")
+                    st.warning("No personal email discovered.")
