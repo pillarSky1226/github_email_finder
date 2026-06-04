@@ -106,6 +106,8 @@ celerybeat.pid
 # Environments
 .env
 .venv
+input.txt
+update_archive.py
 detected_emails.csv
 detected_emails.db
 scanned_users.db

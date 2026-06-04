@@ -17,12 +17,10 @@ DB_DETECTED = 'detected_emails.db'
 
 def init_db():
     """Initialize separate database files for usernames and detected details."""
-    # 1. Scanned Usernames Archive (All searches)
     conn1 = sqlite3.connect(DB_SCANNED)
     conn1.execute("CREATE TABLE IF NOT EXISTS scanned (username TEXT UNIQUE)")
     conn1.close()
 
-    # 2. Detected Emails Archive (Only findings)
     conn2 = sqlite3.connect(DB_DETECTED)
     cursor2 = conn2.cursor()
     cursor2.execute("""
@@ -81,6 +79,16 @@ def fetch_detected_users():
     rows = conn.execute("SELECT personal_email, github_name, github_profile_url FROM detected_emails ORDER BY id DESC").fetchall()
     conn.close()
     return rows
+
+def generate_scanned_csv():
+    """Convert archived usernames to CSV format."""
+    users = fetch_scanned_users()
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Archived Usernames"])
+    for user in users:
+        writer.writerow([user])
+    return output.getvalue()
 
 def generate_detected_csv():
     """Convert found user details to CSV format."""
@@ -180,6 +188,12 @@ with tab1:
 
 with tab2:
     if archived_usernames:
+        st.download_button(
+            label="📥 Download List",
+            data=generate_scanned_csv(),
+            file_name="searched_users.csv",
+            mime="text/csv"
+        )
         table_archived = [{"#": i, "Username": name} for i, name in enumerate(archived_usernames, 1)]
         st.table(table_archived)
     else:
@@ -188,33 +202,58 @@ with tab2:
 st.divider()
 
 # --- Search Section ---
+st.subheader("🔍 Search & Archive")
 col_u, col_t = st.columns([3, 2])
-username_input = col_u.text_input("Enter GitHub Username")
-token = col_t.text_input("Token (Optional)", type="password")
+username_input = col_u.text_input("Enter GitHub Username", key="single_user")
+token = col_t.text_input("Token (Optional)", type="password", key="search_token")
 
-if st.button("Scan & Archive", type="primary"):
-    if not username_input:
-        st.error("Please enter a username.")
-    elif is_username_scanned(username_input):
-        st.warning(f"User `{username_input}` has already been scanned.")
+# --- Bulk Upload Section ---
+st.subheader("📁 Bulk Upload (.txt)")
+uploaded_file = st.file_uploader("Upload a TXT file with usernames (separated by spaces or lines)", type="txt")
+
+if st.button("Process & Archive", type="primary"):
+    usernames_to_process = []
+    
+    # Collect from manual input
+    if username_input:
+        usernames_to_process.append(username_input.strip())
+        
+    # Collect from file upload
+    if uploaded_file:
+        file_contents = uploaded_file.read().decode("utf-8")
+        # Split by whitespace (covers spaces, tabs, and newlines)
+        file_usernames = file_contents.split()
+        usernames_to_process.extend([u.strip() for u in file_usernames if u.strip()])
+
+    if not usernames_to_process:
+        st.error("Please enter a username or upload a file.")
     else:
-        with st.status(f"Processing `{username_input}`...") as status:
-            save_username_to_archive(username_input)
-            repos, err = get_repos(username_input, token)
-            if err:
-                st.error(err)
-            else:
-                found_email, found_name = None, None
-                for repo in repos:
-                    status.write(f"Checking `{repo.name}`...")
-                    email, name, success = scan_repository(username_input, repo.name, token)
-                    if success:
-                        found_email, found_name = email, name
-                        save_detected_to_archive(email, username_input, name)
-                        break
+        with st.status("Processing Usernames...") as status:
+            for uname in usernames_to_process:
+                if is_username_scanned(uname):
+                    status.write(f"⏭️ `{uname}` is already in the archive. Skipping...")
+                    continue
                 
-                if found_email:
-                    st.success(f"✅ Found: {found_name}")
-                    st.info(f"Email: {found_email}")
+                status.write(f"🔍 Scanning `{uname}`...")
+                # Always archive the username first
+                save_username_to_archive(uname)
+                
+                repos, err = get_repos(uname, token)
+                if err:
+                    status.write(f"❌ Error for `{uname}`: {err}")
                 else:
-                    st.warning("No personal email discovered.")
+                    found_email, found_name = None, None
+                    for repo in repos:
+                        status.write(f"  Checking `{uname}/{repo.name}`...")
+                        email, name, success = scan_repository(uname, repo.name, token)
+                        if success:
+                            found_email, found_name = email, name
+                            save_detected_to_archive(email, uname, name)
+                            break
+                    
+                    if found_email:
+                        status.write(f"✅ Found: {found_name} ({found_email})")
+                    else:
+                        status.write(f"⚠️ No personal email discovered for `{uname}`.")
+            
+            st.success("Batch processing complete!")
